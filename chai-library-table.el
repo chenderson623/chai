@@ -196,7 +196,10 @@ Uses simple propertized strings for display."
            (propertize (string-join (or (chai-book-keywords book) nil) ",")
                        'face 'chai-library-keywords)
            ;; Time
-           (propertize (format-time-string "%Y-%m-%d" (chai-book-modified book))
+             (propertize (format-time-string
+                  "%Y-%m-%d"
+                  (or (chai-book-created book)
+                    (chai-book-modified book)))
                        'face 'chai-library-time)))))
 
 

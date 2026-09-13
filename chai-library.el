@@ -95,6 +95,7 @@ Groups:
   status      ; Symbol: 'unread, 'reading, 'done, 'archived, 'unmanaged
   rating      ; Integer: 0-5
   file-path   ; Absolute path
+  created     ; Time object from CREATED metadata, when present
   modified    ; Time object
   )
 
@@ -131,9 +132,27 @@ default and is not shown."
 ;; - chai-library-table-column-widths: for configurable column widths
 ;; These are not currently used but kept for backward compatibility.
 
-(defun chai-library--generate-id ()
-  "Generate a new ID string using `chai-library-id-format'."
-  (format-time-string chai-library-id-format))
+(defun chai-library--generate-id (&optional time)
+  "Generate an ID from TIME, or the current time when TIME is nil."
+  (format-time-string chai-library-id-format (or time (current-time))))
+
+(defun chai-library--created-time (created)
+  "Convert CREATED Org timestamp text to an Emacs time value."
+  (when (and (stringp created) (not (string-empty-p created)))
+    (org-time-string-to-time created)))
+
+(defun chai-library--id-for-file (file-path metadata existing-id)
+  "Return the ID for FILE-PATH from METADATA, EXISTING-ID, or file mtime.
+When a CREATED property exists, it takes precedence so changing that
+property changes the managed ID on the next rename."
+  (if-let* ((created-time (chai-library--created-time
+                           (plist-get metadata :created))))
+      (chai-library--generate-id created-time)
+    (or (and (stringp existing-id)
+             (string-match-p chai-library-id-regexp existing-id)
+             existing-id)
+        (chai-library--generate-id
+         (file-attribute-modification-time (file-attributes file-path))))))
 
 (defun chai-library--normalize-metadata-string (s)
   "Normalize metadata string S.
@@ -163,7 +182,7 @@ separators. If the result is empty, return FALLBACK."
 (defun chai-library--read-file-metadata (file-path)
   "Read file-level metadata from FILE-PATH.
 
-Returns a plist: (:id :title :author :keywords :status :rating).
+Returns a plist: (:id :title :author :created :keywords :status :rating).
 ID is read from the first headline's PROPERTIES drawer :ID: (preferred)
 or from legacy #+PROPERTY: ID format (backward compatibility).
 
@@ -173,7 +192,7 @@ that do not require org-mode syntax tables or font-lock."
       (with-temp-buffer
         (insert-file-contents file-path nil 0 2048)
         (let ((case-fold-search t)
-              id title author filetags status rating)
+              id title author created filetags status rating)
           ;; Read #+TITLE, #+AUTHOR, #+FILETAGS from file keywords
           (goto-char (point-min))
           (when (re-search-forward "^#\\+TITLE:[ \t]*\\(.*\\)$" nil t)
@@ -181,6 +200,11 @@ that do not require org-mode syntax tables or font-lock."
           (goto-char (point-min))
           (when (re-search-forward "^#\\+AUTHOR:[ \t]*\\(.*\\)$" nil t)
             (setq author (string-trim (match-string 1))))
+          (goto-char (point-min))
+          (when (re-search-forward "^#\\+CREATED:[ \t]*\\(.*\\)$" nil t)
+            (setq created (string-trim (match-string 1))))
+          (setq created (or created
+                            (chai-library--read-drawer-property "CREATED")))
           (goto-char (point-min))
           (when (re-search-forward "^#\\+FILETAGS:[ \t]*\\(.*\\)$" nil t)
             (setq filetags (string-trim (match-string 1))))
@@ -205,6 +229,7 @@ that do not require org-mode syntax tables or font-lock."
            :id (when (and (stringp id) (string-match-p chai-library-id-regexp id)) id)
            :title (when (and (stringp title) (not (string-empty-p title))) title)
            :author (when (and (stringp author) (not (string-empty-p author))) author)
+           :created created
            :keywords (when (and (stringp filetags) (not (string-empty-p filetags)))
                        (seq-remove
                         #'string-empty-p
@@ -319,11 +344,11 @@ If the file has no headline, creates one with the ID in a PROPERTIES drawer."
          (id-from-name (and parsed (nth 0 parsed)))
          (meta (chai-library--read-file-metadata file-path))
          (id-from-meta (plist-get meta :id))
-         (id (cond
-              ((and (stringp preferred-id) (string-match-p chai-library-id-regexp preferred-id)) preferred-id)
-              ((and (stringp id-from-name) (string-match-p chai-library-id-regexp id-from-name)) id-from-name)
-              ((and (stringp id-from-meta) (string-match-p chai-library-id-regexp id-from-meta)) id-from-meta)
-              (t (chai-library--generate-id)))))
+         (id (or (and (stringp preferred-id)
+                (string-match-p chai-library-id-regexp preferred-id)
+                preferred-id)
+              (chai-library--id-for-file
+               file-path meta (or id-from-name id-from-meta)))))
     ;; Use new function that handles files without headlines
     (chai-library--ensure-book-structure file-path id)
     id))
@@ -462,7 +487,10 @@ Used by `chai:' links."
   "Parse FILENAME in DIR into a `chai-book' struct."
   (let* ((file-path (expand-file-name filename dir))
          (attrs (or attrs (file-attributes file-path)))
-         (mod-time (file-attribute-modification-time attrs)))
+      (mod-time (file-attribute-modification-time attrs))
+      (created-time (chai-library--created-time
+           (plist-get (chai-library--read-file-metadata file-path)
+            :created))))
     (if-let* ((parts (chai-library--parse-managed-filename filename)))
         (let* ((id (nth 0 parts))
                (author (or (nth 1 parts) ""))
@@ -490,6 +518,7 @@ Used by `chai:' links."
              :status status
              :rating rating
              :file-path file-path
+             :created created-time
              :modified mod-time)))
       (chai-book-create
        :id nil
@@ -499,6 +528,7 @@ Used by `chai:' links."
        :status 'unmanaged
        :rating nil
        :file-path file-path
+      :created created-time
        :modified mod-time))))
 
 (defun chai-library--generate-filename (book)
@@ -529,18 +559,16 @@ Returns a cons (STATUS . VALUE):
 When DRY-RUN is non-nil, report but do not perform the rename or any file
 modifications."
   (let ((base (file-name-nondirectory file-path)))
-    (cond
-     ((chai-library--parse-managed-filename base)
-      (cons 'managed nil))
-     (t
-      (let* ((meta (chai-library--read-file-metadata file-path))
-             (title (plist-get meta :title))
-             (author (plist-get meta :author)))
-        (let* ((id-from-meta (plist-get meta :id))
-               (id (or (and (stringp id-from-meta)
-                            (string-match-p chai-library-id-regexp id-from-meta)
-                            id-from-meta)
-                       (chai-library--generate-id)))
+    (let* ((parsed (chai-library--parse-managed-filename base))
+           (meta (chai-library--read-file-metadata file-path))
+           (id-from-name (and parsed (nth 0 parsed)))
+           (id-from-meta (plist-get meta :id))
+           (id (chai-library--id-for-file
+                file-path meta (or id-from-name id-from-meta))))
+      (if (and parsed (equal id id-from-name))
+          (cons 'managed nil)
+        (let* ((title (plist-get meta :title))
+               (author (plist-get meta :author))
                (keywords (plist-get meta :keywords))
                (status-rating (plist-get meta :status))
                (rating-val (plist-get meta :rating))
@@ -573,7 +601,7 @@ modifications."
                   (rename-file file-path new-path)
                   (message "Chai Library: Renamed %s -> %s" base new-filename)
                   (cons 'success new-path))
-              (error (cons 'error (error-message-string err))))))))))))
+              (error (cons 'error (error-message-string err)))))))))))
 
 (defun chai-library-scan (&optional force)
   "Scan library directory and return books."
@@ -627,9 +655,9 @@ Returns the new path on success, nil otherwise."
     (let ((files (directory-files chai-library-directory nil "\\.org\\'")))
       (dolist (file files)
         (let ((file-path (expand-file-name file chai-library-directory)))
-          ;; Skip Emacs lock files (e.g. .#foo.org) and already-managed files
-          (unless (or (string-prefix-p ".#" (file-name-nondirectory file))
-                      (chai-library--parse-managed-filename file))
+          ;; Skip Emacs lock files (e.g. .#foo.org).
+          ;; Managed files are checked for changed CREATED dates too.
+          (unless (string-prefix-p ".#" (file-name-nondirectory file))
             (condition-case err
                 (when-let* ((new-path (chai-library--auto-rename-if-manageable file-path)))
                   ;; Update scan cache
