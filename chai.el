@@ -508,15 +508,10 @@ PATH format is either \\='TYPE\\=' or \\='TYPE:NOTE\\='."
 (defun chai--install-context-menu-keys ()
   "Install Chai's context menu keys in the current buffer."
   (when (boundp 'context-menu-mode-map)
-    (let ((context-menu-binding
-           (condition-case nil
-               (lookup-key context-menu-mode-map [down-mouse-3])
-             (wrong-type-argument nil))))
-      (when context-menu-binding
-        (let ((map (copy-keymap (current-local-map))))
-          (define-key map [down-mouse-3] context-menu-binding)
-          (define-key map [mouse-3] #'ignore)
-          (use-local-map map))))))
+    (let ((map (copy-keymap (current-local-map))))
+      (define-key map [down-mouse-3] (lookup-key context-menu-mode-map [down-mouse-3]))
+      (define-key map [mouse-3] #'ignore)
+      (use-local-map map))))
 
 (defun chai--collect-highlights ()
   "Scan current buffer and return all chai highlights.
