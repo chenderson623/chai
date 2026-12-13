@@ -9,6 +9,9 @@
 (require 'chai-superchat)
 (require 'chai-vector)
 
+;; No test may write the user's table of marks.
+(setq chai-marks-file (make-temp-file "chai-test-marks-" nil ".eld"))
+
 (defmacro chai-test--with-temp-org (contents &rest body)
   "Evaluate BODY in a temporary Org buffer with CONTENTS."
   (declare (indent 1))
@@ -818,6 +821,101 @@ Binds a small `chai-highlight-types' and freezes the exported timestamp."
       (chai-test--kill-file-buffers-under dir)
       (delete-directory dir t))))
 
+;; A batch imported within one second once shared a single ID.
+(ert-deftest chai-test-library-generate-id-skips-taken-ids ()
+  "A new ID moves to the next free second, past books and IDs already issued."
+  (let* ((dir (make-temp-file "chai-library-" t))
+         (now (date-to-time "2025-01-01 12:00:00")))
+    (unwind-protect
+        (let* ((chai-library-directory dir)
+               (taken (format-time-string chai-library-id-format now)))
+          (with-temp-file (expand-file-name (concat taken "__A__One.org") dir)
+            (insert "* One\n"))
+          (cl-letf (((symbol-function 'current-time) (lambda () now)))
+            (let ((a (chai-library--generate-id)))
+              (should (equal a (format-time-string chai-library-id-format
+                                                   (time-add now 1))))
+              ;; Each caller names its file before asking again.
+              (with-temp-file (expand-file-name (concat a "__B__Two.org") dir)
+                (insert "* Two\n"))
+              (should (equal (chai-library--generate-id)
+                             (format-time-string chai-library-id-format
+                                                 (time-add now 2))))))
+          (should-not (chai-library--free-id-p taken))
+          (should-not (chai-library--free-id-p "not-an-id")))
+      (delete-directory dir t))))
+
+(ert-deftest chai-test-library-created-id-skips-taken-ids ()
+  "A managed book follows CREATED without reusing another book's ID."
+  (let* ((dir (make-temp-file "chai-library-" t))
+         (created "[2025-01-01 Wed 12:00]")
+         (created-time (chai-library--created-time created))
+         (taken-id (format-time-string chai-library-id-format created-time))
+         (expected-id (format-time-string chai-library-id-format
+                                          (time-add created-time 1)))
+         (old-id "20241231T120000")
+         (file (expand-file-name (concat old-id "__Book.org") dir)))
+    (unwind-protect
+        (let ((chai-library-directory dir))
+          (with-temp-file (expand-file-name (concat taken-id "__Other__Book.org") dir)
+            (insert "* Existing book\n"))
+          (with-temp-file file
+            (insert "#+CREATED: " created "\n"
+                    "* Book\n:PROPERTIES:\n:ID: " old-id "\n:END:\n"))
+          (let* ((result (chai-library--rename-to-managed file))
+                 (new-path (cdr result))
+                 (new-id (car (chai-library--parse-managed-filename
+                               (file-name-nondirectory new-path)))))
+            (should (eq (car result) 'success))
+            (should (equal new-id expected-id))
+            (should (equal (plist-get
+                            (chai-library--read-file-metadata new-path) :id)
+                           expected-id))
+            (should (eq (car (chai-library--rename-to-managed new-path))
+                        'managed))))
+      (chai-test--kill-file-buffers-under dir)
+      (delete-directory dir t))))
+
+(ert-deftest chai-test-library-adoption-refuses-a-taken-id ()
+  "A loose file carrying another book's ID is adopted under an ID of its own."
+  (let* ((dir (make-temp-file "chai-library-" t))
+         (taken "20250101T120000")
+         (file (expand-file-name "Copied Note.org" dir)))
+    (unwind-protect
+        (let ((chai-library-directory dir))
+          (with-temp-file (expand-file-name (concat taken "__A__One.org") dir)
+            (insert "* One\n:PROPERTIES:\n:ID: " taken "\n:END:\n"))
+          (with-temp-file file
+            (insert "* Copied Note\n:PROPERTIES:\n:ID: " taken "\n:END:\nBody\n"))
+          (let* ((result (chai-library--rename-to-managed file))
+                 (new-path (cdr result))
+                 (id (substring (file-name-nondirectory new-path) 0 15)))
+            (should (eq (car result) 'success))
+            (should-not (equal id taken))
+            (with-temp-buffer
+              (insert-file-contents new-path)
+              (should (string-match-p (concat "^:ID: " id "$") (buffer-string)))
+              (should-not (string-match-p taken (buffer-string))))))
+      (chai-test--kill-file-buffers-under dir)
+      (delete-directory dir t))))
+
+(ert-deftest chai-test-library-long-title-fits-a-file-name ()
+  "A title too long for a file name is shortened, and the book is adopted."
+  (let* ((dir (make-temp-file "chai-library-" t))
+         (title (concat "X 上的 Mitchell Hashimoto：" (make-string 200 ?长)))
+         (file (expand-file-name "Long.org" dir)))
+    (unwind-protect
+        (let ((chai-library-directory dir))
+          (with-temp-file file (insert "#+TITLE: " title "\n"))
+          (let* ((result (chai-library--rename-to-managed file))
+                 (name (file-name-nondirectory (cdr result))))
+            (should (eq (car result) 'success))
+            (should (<= (string-bytes (encode-coding-string name 'utf-8))
+                        chai-library--filename-max-bytes))
+            (should (string-match-p "__X-上的-Mitchell-Hashimoto：长+\\.org\\'" name))))
+      (chai-test--kill-file-buffers-under dir)
+      (delete-directory dir t))))
+
 (ert-deftest chai-test-library-scan-auto-adopts-unmanaged-files ()
   "Scanning the library adopts unmanaged org files automatically."
   (let* ((dir (make-temp-file "chai-library-" t))
@@ -1103,12 +1201,7 @@ position and use it even when point has moved elsewhere."
     (should-error (chai-mouse-change-type) :type 'user-error)
     (should-error (chai-mouse-edit-annotation) :type 'user-error)))
 
-;;; Export preview
-
-(defun chai-test--kill-preview-buffer ()
-  "Kill the preview buffer if it exists."
-  (when (get-buffer "*Chai Export Preview*")
-    (kill-buffer "*Chai Export Preview*")))
+;;; Heading export
 
 (defun chai-test--kill-heading-export-buffer ()
   "Kill the temporary Heading export buffer if it exists."
@@ -1122,22 +1215,6 @@ position and use it even when point has moved elsewhere."
 (defun chai-test--y-or-n-p-t (&rest _)
   "Mock `y-or-n-p' returning t."
   t)
-
-(ert-deftest chai-test-export-preview-file-name ()
-  "Preview file name is derived from source base with _chai.org suffix."
-  (let ((chai-export-preview-directory "/tmp/preview"))
-    (should (string= (chai--export-preview-file-name "/path/book.org")
-                     "/tmp/preview/book_chai.org"))))
-
-(ert-deftest chai-test-export-preview-file-name-managed ()
-  "Managed file names are only suffixed, not parsed."
-  (let ((chai-export-preview-directory "/tmp/preview"))
-    (should (string= (chai--export-preview-file-name "/path/20250101T120000--foo__bar.org")
-                     "/tmp/preview/20250101T120000--foo__bar_chai.org"))))
-
-(ert-deftest chai-test-export-preview-file-name-nil ()
-  "Nil source file signals user-error."
-  (should-error (chai--export-preview-file-name nil) :type 'user-error))
 
 (ert-deftest chai-test-export-heading-buffer ()
   "Heading export uses the canonical plain Org entry renderer."
@@ -1158,143 +1235,328 @@ position and use it even when point has moved elsewhere."
             (should (buffer-modified-p)))))
     (chai-test--kill-heading-export-buffer)))
 
-(ert-deftest chai-test-export-heading-buffer-uses-configured-file ()
-  "Heading export associates with its configured file for normal saving."
-  (chai-test--kill-heading-export-buffer)
-  (let* ((directory (make-temp-file "chai-heading" t))
-         (file (expand-file-name "reading-note.org" directory)))
-    (unwind-protect
-        (let ((chai-export-heading-file file))
-          (chai-test--with-temp-org "[[chai:key][hi]]"
-            (setq-local buffer-file-name "/tmp/source.org")
-            (chai-test--with-export-env
-              (chai-export-heading)
-              (with-current-buffer "*Chai Heading Export*"
-                (should (string= buffer-file-name file))
-                (should-not (file-exists-p file))
-                (basic-save-buffer)
-                (should (file-exists-p file))
-                (should-not (buffer-modified-p)))
-              (with-temp-buffer
-                (insert-file-contents file)
-                (should (string-search "* [KEY] hi" (buffer-string)))
-                (should (string-search ":SOURCE:" (buffer-string)))))))
-      (chai-test--kill-heading-export-buffer)
-      (delete-directory directory t))))
+;;; The table of marks
 
-(ert-deftest chai-test-export-preview-buffer ()
-  "Preview buffer contains rendered Org content and is editable."
-  (chai-test--kill-preview-buffer)
-  (let ((chai-export-preview-directory "/tmp/preview"))
-    (chai-test--with-temp-org "[[chai:important][hi]]"
-      (setq-local buffer-file-name "/tmp/source.org")
-      (chai-test--with-export-env
-        (chai-export-preview)
-        (let ((buf (get-buffer "*Chai Export Preview*")))
-          (should buf)
-          (with-current-buffer buf
-            (should (string= (buffer-string)
-                             (concat "* [IMPORTANT] hi\n"
-                                     ":PROPERTIES:\n"
-                                     ":SOURCE: [[file:/tmp/source.org::1][L1]]\n"
-                                     ":END:\n")))
-            (should (eq major-mode 'org-mode))
-            (should (not buffer-read-only))
-            (should (string= buffer-file-name "/tmp/preview/source_chai.org"))
-            (should-not (string-search "#+SEQ_TODO:" (buffer-string)))
-            (should-not (string-search "#+TITLE:" (buffer-string)))
-            (should (buffer-modified-p))))))))
+(defconst chai-test--marks-book
+  "#+TITLE: The Book\n* Chapter 1\n** Section A\nSome [[chai:key][important words]] here.\n#+BEGIN_CHAI_COMMENT\nmy thought\n#+END_CHAI_COMMENT\n* Chapter 2\nPlain text to mark later.\n"
+  "A Library book with one highlight and one comment.")
 
-(ert-deftest chai-test-export-preview-buffer-saves-file ()
-  "Preview buffer can be saved to the associated preview file."
-  (chai-test--kill-preview-buffer)
-  (let ((chai-export-preview-directory (make-temp-file "chai-preview" t)))
-    (chai-test--with-temp-org "#+TITLE: Source Title\n[[chai:important][hi]]"
-      (setq-local buffer-file-name "/tmp/source.org")
-      (chai-test--with-export-env
-        (chai-export-preview)
-        (with-current-buffer "*Chai Export Preview*"
-          (basic-save-buffer)
-          (let ((file buffer-file-name))
-            (should (file-exists-p file))
-            (should (string-match-p
-                     "\\* \\[IMPORTANT\\] hi"
-                     (with-temp-buffer
-                       (insert-file-contents file)
-                       (buffer-string)))))
-          (should-not (buffer-modified-p)))))))
+(defmacro chai-test--with-marks (&rest body)
+  "Run BODY with an empty table of marks kept in a temporary file.
+`library' is a temporary Library directory and `book' a book in it."
+  (declare (indent 0))
+  `(let* ((library (make-temp-file "chai-marks-library" t))
+          (book (expand-file-name "20240101T120000__Author__Book Title.org" library))
+          (chai-library-directory library)
+          (chai-marks-file (expand-file-name "marks.eld" library))
+          (chai-index-file (expand-file-name "no-index.db" library))
+          (chai-marks-save-delay 3600)
+          (chai-marks--table nil)
+          (chai-marks--ticks (make-hash-table :test 'equal)))
+     (with-temp-file book (insert chai-test--marks-book))
+     (unwind-protect
+         (progn ,@body)
+       (when chai-marks--save-timer
+         (cancel-timer chai-marks--save-timer)
+         (setq chai-marks--save-timer nil))
+       (when (get-buffer chai--context-panel-buf-name)
+         (kill-buffer chai--context-panel-buf-name))
+       (chai-test--kill-file-buffers-under library)
+       (delete-directory library t))))
 
-(ert-deftest chai-test-export-preview-save-writes-file ()
-  "chai-export-preview-save writes the current export directly."
-  (let ((chai-export-preview-directory (make-temp-file "chai-preview" t)))
-    (chai-test--with-temp-org "#+TITLE: Source Title\n[[chai:important][hi]]"
-      (setq-local buffer-file-name "/tmp/source.org")
-      (chai-test--with-export-env
-        (let ((file (chai-export-preview-save)))
-          (should (file-exists-p file))
-          (should (string= file (expand-file-name "source_chai.org" chai-export-preview-directory)))
+(defun chai-test--marks-summary (marks)
+  "Return MARKS as (KIND TYPE LINE OUTLINE PREVIEW) rows."
+  (mapcar (lambda (mark)
+            (list (plist-get mark :kind) (plist-get mark :type)
+                  (plist-get mark :line) (plist-get mark :outline)
+                  (plist-get mark :preview)))
+          marks))
+
+(ert-deftest chai-test-marks-recorded-when-a-book-is-opened ()
+  "Opening a Library book records where its marks are; other files are not books."
+  (chai-test--with-marks
+    (let ((notes (expand-file-name "notes.org" library)))
+      (with-temp-file notes (insert "* Mine\nA [[chai:key][mark]] in my notes.\n"))
+      (find-file-noselect book)
+      (find-file-noselect notes)
+      (let ((record (gethash "20240101T120000" (chai-marks--table))))
+        (should (equal (plist-get record :title) "The Book"))
+        (should (plist-get record :saved))
+        (should (equal (chai-test--marks-summary (plist-get record :marks))
+                       '((highlight "key" 4 ("Chapter 1" "Section A") "important words")
+                         (comment nil 5 ("Chapter 1" "Section A") "my thought")))))
+      (should (equal (chai-marks-ids) '("20240101T120000"))))))
+
+(ert-deftest chai-test-marks-follow-a-highlight-and-survive-a-restart ()
+  "A highlight is in the table at once, and the table reads back from its file."
+  (chai-test--with-marks
+    (with-current-buffer (find-file-noselect book)
+      (goto-char (point-min))
+      (search-forward "Plain text")
+      (chai-highlight-region (match-beginning 0) (match-end 0) "idea")
+      (let ((marks (plist-get (gethash "20240101T120000" (chai-marks--table)) :marks)))
+        (should (= 3 (length marks)))
+        (should (equal (chai-test--marks-summary (last marks))
+                       '((highlight "idea" 9 ("Chapter 2") "Plain text")))))
+      (should-not (plist-get (gethash "20240101T120000" (chai-marks--table)) :saved))
+      (save-buffer)
+      (should (plist-get (gethash "20240101T120000" (chai-marks--table)) :saved)))
+    (chai-marks-save)
+    (let ((before (gethash "20240101T120000" (chai-marks--table))))
+      (setq chai-marks--table nil)
+      (should (equal (gethash "20240101T120000" (chai-marks--table)) before)))))
+
+(ert-deftest chai-test-marks-read-a-book-again-when-its-file-changed ()
+  "A book changed outside Emacs, or never opened, is read when asked for."
+  (chai-test--with-marks
+    ;; Never opened: found in the Library by its ID.
+    (should (= 2 (length (plist-get (chai-marks-book "20240101T120000") :marks))))
+    (with-temp-file book
+      (insert "* Only\nA [[chai:idea][new mark]].\n"))
+    (set-file-times book (time-add (current-time) 60))
+    (should (equal (chai-test--marks-summary
+                    (plist-get (chai-marks-book "20240101T120000") :marks))
+                   '((highlight "idea" 2 ("Only") "new mark"))))
+    (delete-file book)
+    (should-not (chai-marks-book "20240101T120000"))
+    (should-not (chai-marks-ids))))
+
+(ert-deftest chai-test-marks-cover-the-whole-book-when-narrowed ()
+  "A highlight made in a narrowed book records every mark, numbered from the top."
+  (chai-test--with-marks
+    (with-current-buffer (find-file-noselect book)
+      (goto-char (point-min))
+      (search-forward "* Chapter 2")
+      (org-narrow-to-subtree)
+      (search-forward "Plain text")
+      (chai-highlight-region (match-beginning 0) (match-end 0) "idea")
+      (should (buffer-narrowed-p))
+      (let ((marks (plist-get (gethash "20240101T120000" (chai-marks--table)) :marks)))
+        (should (= 3 (length marks)))
+        (should (= 9 (plist-get (car (last marks)) :line)))))))
+
+(ert-deftest chai-test-marks-only-books-of-the-library-are-books ()
+  "A file outside the Library keeping a book's ID in its name is not that book."
+  (chai-test--with-marks
+    (let* ((exports (make-temp-file "chai-marks-exports" t))
+           (preview (expand-file-name "20240101T120000__Author__Book Title_chai.org" exports)))
+      (unwind-protect
+          (progn
+            (with-temp-file preview (insert "* Copy\nA [[chai:key][copied]] mark.\n"))
+            (find-file-noselect book)
+            (find-file-noselect preview)
+            (should (equal (plist-get (gethash "20240101T120000" (chai-marks--table)) :file)
+                           (expand-file-name book))))
+        (chai-test--kill-file-buffers-under exports)
+        (delete-directory exports t)))))
+
+(ert-deftest chai-test-marks-saving-after-a-highlight-does-not-parse-again ()
+  "Saving right after a highlight takes the file's time without a second parse."
+  (chai-test--with-marks
+    (with-current-buffer (find-file-noselect book)
+      (goto-char (point-min))
+      (search-forward "Plain text")
+      (chai-highlight-region (match-beginning 0) (match-end 0) "idea")
+      (let ((parses 0)
+            (collect (symbol-function 'chai--collect-entries)))
+        (cl-letf (((symbol-function 'chai--collect-entries)
+                   (lambda () (cl-incf parses) (funcall collect))))
+          (save-buffer)
+          (should (= 0 parses))
+          (should (plist-get (gethash "20240101T120000" (chai-marks--table)) :saved))
+          (goto-char (point-max))
+          (insert "More.\n")
+          (save-buffer)
+          (should (= 1 parses)))))))
+
+(ert-deftest chai-test-marks-follow-a-renamed-book ()
+  "Renaming a book, as a status change does, keeps its marks found by ID."
+  (chai-test--with-marks
+    (chai-marks-book "20240101T120000")
+    (let ((renamed (expand-file-name "20240101T120000__Author__Book Title--done.org" library)))
+      (rename-file book renamed)
+      (should (equal (plist-get (chai-marks-book "20240101T120000") :file)
+                     (expand-file-name renamed)))
+      ;; Renamed again while open, the way the Library renames a visited book.
+      (let ((again (expand-file-name "20240101T120000__Author__Book Title--done-5.org" library)))
+        (with-current-buffer (find-file-noselect renamed)
+          (rename-file renamed again)
+          (set-visited-file-name again t t))
+        (let ((record (chai-marks-book "20240101T120000")))
+          (should (equal (plist-get record :file) (expand-file-name again)))
+          (should (= 2 (length (plist-get record :marks)))))))))
+
+(ert-deftest chai-test-show-book-marks-without-opening-the-book ()
+  "A book's marks show beside the Library without visiting it; a click opens it there."
+  (chai-test--with-marks
+    (save-window-excursion
+      (let ((win (chai-show-book-marks book)))
+        (should-not (find-buffer-visiting book))
+        (with-current-buffer (window-buffer win)
+          (should (string-match-p "\\` The Book\n\n Chapter 1\n   Section A\n  L4    important words\n\n"
+                                  (buffer-substring-no-properties (point-min) (point-max))))
+          (goto-char (point-min))
+          (chai-context-panel-next)
+          (chai-context-panel-visit))
+        (let ((source (find-buffer-visiting book)))
+          (should source)
+          (should (eq (window-buffer (selected-window)) source))
+          (with-current-buffer source
+            (should (string-prefix-p "[[chai:key][important words]]"
+                                     (buffer-substring-no-properties
+                                      (window-point (selected-window))
+                                      (point-max))))))))
+    (should (eq (lookup-key chai-library-mode-map (kbd "h")) #'chai-show-book-marks))
+    ;; Asked for by name, from anywhere: the Library's books are offered.
+    (let ((default-directory temporary-file-directory)
+          offered)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt files &rest _)
+                   (setq offered files)
+                   (car files))))
+        (should (equal (chai--read-book-file) (expand-file-name book))))
+      (should (equal offered (list (file-name-nondirectory book)))))))
+
+;; Asked for by name, only the books holding marks are offered.
+(ert-deftest chai-test-read-book-file-offers-only-marked-books ()
+  "The index names books marked before the table; the table overrides it."
+  (chai-test--with-marks
+    (let* ((plain (expand-file-name "20240202T120000__Author__Plain.org" library))
+           (old (expand-file-name "20240303T120000__Author__Old--unread.org" library))
+           (renamed (expand-file-name "20240303T120000__Author__Old--done-5.org" library))
+           (stale (expand-file-name "20240404T120000__Author__Cleared.org" library))
+           ;; One import batch gave two books the same ID; only one is marked.
+           (twin (expand-file-name "20240505T120000__A__Marked twin.org" library))
+           (other (expand-file-name "20240505T120000__B__Plain twin.org" library))
+           offered)
+      (with-temp-file plain (insert "* Plain\nNo marks here.\n"))
+      (with-temp-file renamed (insert chai-test--marks-book))
+      (with-temp-file stale (insert "* Cleared\nThe marks were removed.\n"))
+      (with-temp-file twin (insert chai-test--marks-book))
+      (with-temp-file other (insert "* Plain twin\n"))
+      ;; The table has read the cleared book as its file stands: no marks.
+      (chai-marks-book "20240404T120000" stale)
+      (cl-letf (((symbol-function 'chai-index-marked-files)
+                 ;; The index is older: it has the renamed book under its
+                 ;; old name, and still thinks the cleared book is marked.
+                 (lambda () (list old stale twin)))
+                ((symbol-function 'completing-read)
+                 (lambda (_prompt files &rest _)
+                   (setq offered files)
+                   (car files))))
+        ;; Nothing yet in the table with marks: only the index's books,
+        ;; and of the twins only the one the index named.
+        (should (equal (chai--read-book-file) twin))
+        (should (equal offered (mapcar #'file-name-nondirectory (list twin renamed))))
+        ;; A book the table recorded with marks joins them, newest first.
+        (chai-marks-book "20240101T120000" book)
+        (chai--read-book-file)
+        (should (equal offered (mapcar #'file-name-nondirectory
+                                       (list twin renamed book)))))
+      ;; A renamed file whose ID another book shares cannot be told apart.
+      (let ((gone (expand-file-name "20240505T120000__A__Old name.org" library)))
+        (cl-letf (((symbol-function 'chai-index-marked-files) (lambda () (list gone))))
+          (should (equal (chai--marked-book-files)
+                         (list (file-name-nondirectory book))))))
+      ;; No index and nothing marked in the table: say so.
+      (let ((chai-marks--table (make-hash-table :test 'equal)))
+        (should-error (chai--read-book-file) :type 'user-error)))))
+
+(ert-deftest chai-test-show-book-marks-by-heading-and-book-list ()
+  "Alone, a book's marks sit under its headings; below, the marked books list."
+  (chai-test--with-marks
+    (let ((other (expand-file-name "20240202T120000__Someone__Other-Book.org" library))
+          (text (lambda (buffer)
+                  (with-current-buffer buffer
+                    (buffer-substring-no-properties (point-min) (point-max))))))
+      (with-temp-file book
+        (insert chai-test--marks-book "Later [[chai:idea][a second thought]].\n"
+                "* Chapter 3\n** Part X\nIn [[chai:key][part x]].\n"
+                "* Chapter 1 again\n"))
+      (with-temp-file other
+        (insert "#+TITLE: The Other Book\n* Opening\n[[chai:key][other words]]\n"))
+      (save-window-excursion
+        (let* ((names (mapcar #'file-name-nondirectory (list other book)))
+               (win (chai--show-book-marks book names))
+               (panel (window-buffer win))
+               (list-win (get-buffer-window chai--book-list-buf-name)))
+          ;; Headings once each, in the book's order, each mark under its own.
           (should (string-match-p
-                   "\\* \\[IMPORTANT\\] hi"
-                   (with-temp-buffer
-                     (insert-file-contents file)
-                     (buffer-string)))))))))
+                   (concat "\\` The Book\n\n"
+                           " Chapter 1\n   Section A\n  L4    important words\n\n"
+                           "  L5    my thought\n\n\n"
+                           " Chapter 2\n  L[0-9]+ +a second thought\n\n\n"
+                           " Chapter 3\n   Part X\n  L[0-9]+ +part x\n\n")
+                   (funcall text panel)))
+          ;; Under the mouse one mark lights up, not its neighbours too.
+          (with-current-buffer panel
+            (goto-char (point-min))
+            (search-forward "important words")
+            ;; It stops before the gap line, which leads nowhere.
+            (should (= (next-single-property-change (point) 'mouse-face)
+                       (1- (save-excursion (search-forward "L5") (line-beginning-position)))))
+            (should-not (get-text-property
+                         (1- (save-excursion (search-forward "L5") (line-beginning-position)))
+                         'chai-mark-pos)))
+          ;; Below the panel, the marked books, this one pointed at.
+          (should list-win)
+          (should (eq (window-parameter list-win 'window-side) 'right))
+          (with-current-buffer (window-buffer list-win)
+            (should (equal (funcall text (current-buffer))
+                           "   Other Book  Someone\n ▶ The Book  Author\n"))
+            ;; Picking the other book shows its marks in the panel.
+            (goto-char (point-min))
+            (chai-book-list-show)
+            (should (string-match-p "\\` The Other Book\n\n Opening\n  L3    other words\n\n"
+                                    (funcall text panel)))
+            (should (string-prefix-p " ▶ The Other Book" (funcall text (current-buffer)))))
+          ;; Closing the panel closes the list with it.
+          (with-current-buffer panel (chai-context-panel-toggle))
+          (should-not (get-buffer-window chai--book-list-buf-name))))
+      (when (get-buffer chai--book-list-buf-name)
+        (kill-buffer chai--book-list-buf-name)))))
 
-(ert-deftest chai-test-export-preview-no-file-name ()
-  "Preview command errors from a source buffer without file name."
-  (chai-test--kill-preview-buffer)
-  (chai-test--with-temp-org "[[chai:important][hi]]"
-    (should-error (chai-export-preview) :type 'user-error)))
+(ert-deftest chai-test-book-list-lights-one-row-and-does-not-wrap ()
+  "Under the mouse one book lights up, not the list; a long title stays on its line."
+  (let ((chai-library-directory temporary-file-directory)
+        (names '("20240101T120000__A__First-Book.org"
+                 "20240202T120000__B__Second-Book.org")))
+    (unwind-protect
+        (progn
+          (global-visual-line-mode 1)
+          (with-current-buffer (chai--render-book-list names (car names))
+            (should truncate-lines)
+            (should-not visual-line-mode)
+            (goto-char (point-min))
+            ;; The region lit under the mouse ends with the first line.
+            (should (= (next-single-property-change (point) 'mouse-face)
+                       (line-beginning-position 2)))
+            (should (string-prefix-p " ▶ First Book  A\n"
+                                     (buffer-substring-no-properties
+                                      (point-min) (point-max))))))
+      (global-visual-line-mode -1)
+      (when (get-buffer chai--book-list-buf-name)
+        (kill-buffer chai--book-list-buf-name)))))
 
-(ert-deftest chai-test-export-preview-source-links ()
-  "Source links in the preview point to the original source file."
-  (chai-test--kill-preview-buffer)
-  (let ((chai-export-preview-directory "/tmp/preview"))
-    (chai-test--with-temp-org "[[chai:important][hi]]"
-      (setq-local buffer-file-name "/tmp/source.org")
-      (chai-export-preview)
-      (with-current-buffer "*Chai Export Preview*"
-        (should (string-search "file:/tmp/source.org" (buffer-string)))
-        (should-not (string-search "preview/source_chai.org" (buffer-string)))))))
-
-(ert-deftest chai-test-export-preview-guards-modified-buffer ()
-  "Rerunning the command on a modified preview buffer asks before replacing."
-  (chai-test--kill-preview-buffer)
-  (let ((chai-export-preview-directory "/tmp/preview"))
-    (chai-test--with-temp-org "[[chai:important][hi]]"
-      (setq-local buffer-file-name "/tmp/source.org")
-      (chai-export-preview)
-      (let ((buf (get-buffer "*Chai Export Preview*")))
-        (with-current-buffer buf
-          (goto-char (point-max))
-          (insert "\nuser edit")
-          (set-buffer-modified-p t))
-        (advice-add 'y-or-n-p :override #'chai-test--y-or-n-p-nil)
-        (unwind-protect
-            (should-error (chai-export-preview) :type 'user-error)
-          (advice-remove 'y-or-n-p #'chai-test--y-or-n-p-nil))
-        (with-current-buffer buf
-          (should (string-search "user edit" (buffer-string)))
-          (should (buffer-modified-p)))))))
-
-(ert-deftest chai-test-export-preview-replaces-when-confirmed ()
-  "Rerunning the command replaces a modified preview buffer when confirmed."
-  (chai-test--kill-preview-buffer)
-  (let ((chai-export-preview-directory "/tmp/preview"))
-    (chai-test--with-temp-org "[[chai:important][hi]]"
-      (setq-local buffer-file-name "/tmp/source.org")
-      (chai-export-preview)
-      (let ((buf (get-buffer "*Chai Export Preview*")))
-        (with-current-buffer buf
-          (goto-char (point-max))
-          (insert "\nuser edit")
-          (set-buffer-modified-p t))
-        (advice-add 'y-or-n-p :override #'chai-test--y-or-n-p-t)
-        (unwind-protect
-            (chai-export-preview)
-          (advice-remove 'y-or-n-p #'chai-test--y-or-n-p-t))
-        (with-current-buffer buf
-          (should-not (string-search "user edit" (buffer-string)))
-          (should (buffer-modified-p)))))))
+(ert-deftest chai-test-context-panel-leads-back-to-the-mark ()
+  "The panel lists highlights by type and comments last; an entry goes back to its place."
+  (chai-test--with-marks
+    (let* ((source (find-file-noselect book))
+           (marks (plist-get (chai-marks-book "20240101T120000") :marks))
+           (panel (chai--render-context-panel marks nil source)))
+      (with-current-buffer panel
+        (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+          (should (string-match-p "\\` KEY (1)\n  L4    important words\n\n\n COMMENT (1)\n  L5    my thought\n\n" text)))
+        (goto-char (point-min))
+        (chai-context-panel-next)
+        (should (looking-at-p "  L4"))
+        (chai-context-panel-next)
+        (should (looking-at-p "  L5"))
+        (chai-context-panel-previous)
+        (should (looking-at-p "  L4"))
+        (chai-context-panel-visit))
+      (should (eq (window-buffer (selected-window)) source))
+      (should (= (window-point (selected-window)) (plist-get (car marks) :beg))))))
 
 (provide 'chai-test)
 ;;; chai-test.el ends here
@@ -1925,15 +2187,15 @@ An absent channel contributes nothing to the fusion, so nothing needs a branch."
   (let ((passages (list (list 1 '(:title "共识" :outline "第五章 › 选举") "正文甲")
                         (list 2 '(:title "烹饪" :file "/tmp/x.org") "正文乙"))))
     (let ((rendered (chai-context-render passages)))
-      (should (string-match-p "\\[1\\] 《共识》 › 第五章 › 选举\n正文甲" rendered))
-      (should (string-match-p "\\[2\\] 《烹饪》\n正文乙" rendered))
+      (should (string-match-p "\\[1\\] “共识” › 第五章 › 选举\n正文甲" rendered))
+      (should (string-match-p "\\[2\\] “烹饪”\n正文乙" rendered))
       ;; The first passage is presented first: rank order is the contract.
       (should (< (string-match "\\[1\\]" rendered) (string-match "\\[2\\]" rendered))))))
 
 (ert-deftest chai-test-context-names-a-source-without-an-outline ()
   "A passage above the first heading still names its book."
-  (should (equal (chai-context-source-name '(:title "共识")) "《共识》"))
-  (should (equal (chai-context-source-name '(:file "/tmp/某书.org")) "《某书》")))
+  (should (equal (chai-context-source-name '(:title "共识")) "“共识”"))
+  (should (equal (chai-context-source-name '(:file "/tmp/某书.org")) "“某书”")))
 
 (ert-deftest chai-test-context-resolves-a-citation-to-its-passage ()
   "A citation number maps back to the passage it was given for."
@@ -1955,7 +2217,7 @@ An absent channel contributes nothing to the fusion, so nothing needs a branch."
               ((symbol-function 'chai-context-for)
                (lambda (&rest _) (list (list 1 '(:title "共识") "Raft 的选举过程。")))))
       (chai-superchat-attach nil)
-      (should (string-match-p "\\[1\\] 《共识》" turn))
+      (should (string-match-p "\\[1\\] “共识”" turn))
       (should (string-suffix-p "共识算法" turn))
       (should (= (length chai-superchat--passages) 1)))))
 
@@ -2045,7 +2307,7 @@ about something else helps nobody."
                (lambda (&rest _) (list (list 1 '(:title "共识") "Raft 的选举过程。")))))
       (let ((result (chai-superchat-command "chai" "共识算法是什么" nil nil nil)))
         (should (eq (plist-get result :type) :llm-query))
-        (should (string-match-p "\\[1\\] 《共识》" (plist-get result :prompt)))
+        (should (string-match-p "\\[1\\] “共识”" (plist-get result :prompt)))
         ;; The question is what the conversation shows; the passages are not.
         (should (equal (plist-get result :user-message) "共识算法是什么"))
         (should (string-suffix-p "共识算法是什么" (plist-get result :prompt)))
@@ -2072,7 +2334,7 @@ recollection, which is what a Library answer must never be."
   (cl-letf (((symbol-function 'chai-context-for)
              (lambda (query) (list (list 1 (list :title query) "x")))))
     (let ((result (chai-superchat-command "chai" "" "共识算法" nil nil)))
-      (should (string-match-p "《共识算法》" (plist-get result :prompt))))))
+      (should (string-match-p "“共识算法”" (plist-get result :prompt))))))
 
 ;;; Keeping the index up to date
 
@@ -2231,11 +2493,10 @@ must carry it."
       "* Empty\n#+BEGIN_CHAI_COMMENT\n\n#+END_CHAI_COMMENT\n"
     (should (equal "" (chai--export-items-as-org (chai--collect-items))))))
 
-(ert-deftest chai-test-export-outline-preview-copy-and-save-agree ()
-  "Preview, Org copy and direct save share the same chapter structure."
-  (let ((chai-export-preview-directory (make-temp-file "chai-outline" t))
-        (kill-ring nil))
-    (chai-test--kill-preview-buffer)
+(ert-deftest chai-test-export-outline-copy-and-heading-agree ()
+  "Org copy and the heading buffer share the same chapter structure."
+  (let ((kill-ring nil))
+    (chai-test--kill-heading-export-buffer)
     (unwind-protect
         (chai-test--with-temp-org "* Chapter\n** Section\n[[chai:key][Note]]\n"
           (setq-local buffer-file-name "/tmp/source.org")
@@ -2244,16 +2505,18 @@ must carry it."
             (should (equal (chai-test--export-headlines expected)
                            '("* Chapter" "** Section" "*** [KEY] Note")))
             (save-window-excursion
-              (chai-export-preview))
-            (with-current-buffer "*Chai Export Preview*"
+              (chai-export-heading))
+            (with-current-buffer "*Chai Heading Export*"
               (should (equal (buffer-string) expected))
-              (should-not buffer-read-only))
-            (let ((file (chai-export-preview-save)))
-              (with-temp-buffer
-                (insert-file-contents file)
-                (should (equal (buffer-string) expected))))))
-      (chai-test--kill-preview-buffer)
-      (delete-directory chai-export-preview-directory t))))
+              (should-not buffer-file-name))))
+      (chai-test--kill-heading-export-buffer))))
+
+(ert-deftest chai-test-export-writes-no-file ()
+  "No export command writes the marks to a file."
+  (should-not (fboundp 'chai-export-preview))
+  (should-not (fboundp 'chai-export-preview-save))
+  (should-not (boundp 'chai-export-preview-directory))
+  (should-not (boundp 'chai-export-heading-file)))
 
 ;;; Store and insert notes
 

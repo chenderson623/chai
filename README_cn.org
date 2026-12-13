@@ -35,25 +35,21 @@ Chai 是一个本地优先的 Emacs 阅读工作流：把一个 Org 书库变成
 📖 阅读 → 🔖 标记 → 🔎 找回 → 💬 带引用提问 → ✍️ 带章节上下文导出
 #+end_quote
 
-** v2.1.0 新特性
+** v3.0.0 新特性
 
-- *读完一本，笔记放到哪都行。* =M-x chai-store-notes= 像 =org-store-link= 收集链接
-  那样收集整篇标记；=M-x chai-insert-stored-notes= 把它们插到你自己笔记的任意标题下，
-  外面套一个以书名命名、带回链的标题。
-- *笔记不会丢掉它在书里的位置。* Org 复制、heading buffer、preview 和直接保存都会
-  还原相关的原文标题路径。位于“第五章 → 共识协议 → Raft”下的笔记仍在这套结构里，
-  而不是变成无上下文的一级条目；没有笔记的标题不会导出。
-- *全库检索不会卡住 Emacs。* 旁路 SQLite 索引在独立进程中增量重建；中文无需外部
-  分词器；标记过的段落优先；打开结果会落在原文精确位置。Library 表格中按 =f= 搜全库，
-  按 =F= 只搜光标所在的书。
-- *答案带有可检查的来源。* =chai-context.el= 提供编号段落和引用校验，
-  =chai-superchat.el= 把这套契约接入 superchat，=chai-ask= 是不使用聊天客户端时的退路；
-  可选向量召回则增加按语义匹配的第三路检索。
-- *没有迁移陷阱。* 原书始终是普通 Org 文件；全文与向量索引都是可丢弃的旁路数据库，
-  删除后只需重建。
+- *高亮留在书里，不开书也能翻。* 高亮和批注仍然写在 Org 正文里，=chai-marks.el= 只记
+  它们在哪里。在书库表格里对着一本书按 =h=，或运行 =M-x chai-show-book-marks=：这本书
+  的高亮在侧边面板里按章节标题排列，书本身不用打开。面板下方列出所有有高亮的书，点一本
+  就切换。=RET= 或点击一条高亮，打开书并跳到那里。
+- *跟着书读的面板也能跳回原处。* =M-x chai-context-panel-toggle= 按类型列出这本书的高亮，
+  =RET= 或点击跳到那一条，=n= / =p= 上下移动。
+- *每本书有自己的 ID。* 以前同一秒内导入的一批书共用一个 ID，=chai:= 链接打开哪本全凭
+  顺序。新 ID 会跳过已被占用的秒；标题过长也不会再让文件改名失败。
+- *不兼容：不再导出为文件。* 删除 =chai-export-preview=、=chai-export-preview-save=、
+  =chai-export-preview-directory= 和 =chai-export-heading-file=，请从配置中去掉它们。
+  复制到剪贴板、=chai-export-heading= 的临时 buffer 和 stored notes 保留。
 
-最短验证路径：先运行 =M-x chai-index-rebuild=，再运行 =M-x chai-search=。要验证
-结构化导出，在多层 Org 标题下放一个 Chai 标记，然后运行 =M-x chai-export-preview=。
+已有书库升级后，请运行一次 =M-x chai-index-rebuild=，让搜索索引用上每本书现在的文件名。
 
 ** 演示
 
@@ -102,8 +98,8 @@ Chai 默认使用以下目录结构（均在 =~/.emacs.d/chai/= 下）：
 ├── library/          ;; 知识库文件（已接管的 .org 文件）
 ├── inbox/            ;; 待导入文件
 ├── archive/          ;; 导入后原文件归档
-├── exports/          ;; 可编辑的导出预览文件
-└── index.db          ;; 可丢弃的检索与可选语义索引
+├── index.db          ;; 可丢弃的检索与可选语义索引
+└── marks.eld         ;; 可丢弃的高亮位置表
 #+end_example
 
 可通过以下变量自定义：
@@ -113,10 +109,12 @@ Chai 默认使用以下目录结构（均在 =~/.emacs.d/chai/= 下）：
 | =chai-library-directory= | 知识库目录 | =~/.emacs.d/chai/library/= |
 | =chai-library-import-inbox= | 导入收件箱 | =~/.emacs.d/chai/inbox/= |
 | =chai-library-import-archive= | 归档目录 | =~/.emacs.d/chai/archive/= |
-| =chai-export-preview-directory= | 导出预览目录 | =~/.emacs.d/chai/exports/= |
-| =chai-export-heading-file= | 可编辑 heading buffer 的固定保存文件 | =nil= |
 | =chai-stored-notes-keep-after-insertion= | 插入后保留已收集的笔记 | =nil= |
 | =chai-index-file= | 检索索引数据库 | =~/.emacs.d/chai/index.db= |
+| =chai-context-panel-width= | 上下文面板的宽度（占窗口框架的比例，或列数） | =0.4= |
+| =chai-context-books-height= | 面板下方书单的高度（占窗口框架的比例，或行数） | =0.3= |
+| =chai-context-panel-entry-gap= | 面板里两条高亮之间空行的高度（占一行高度的比例），=nil= 表示不留空 | =0.4= |
+| =chai-marks-file= | 每本书的高亮和批注在哪里 | =~/.emacs.d/chai/marks.eld= |
 | =chai-index-preview-chars= | 索引中为展示保存的段落字数 | =240= |
 | =chai-index-chunk-max-chars= | 单个段落的字数上限 | =800= |
 | =chai-index-progress-in-echo-area= | 在 echo area 显示重建进度 | =t= |
@@ -210,6 +208,7 @@ emacs --batch -L . -l chai-library.el -l chai-library-batch-rename.el \
 | =c= | 清除过滤 |
 | =S= | 切换排序方式 |
 | =g= | 刷新列表 |
+| =h= | 不打开书，查看这本书的高亮和批注 |
 
 =?= 打开的是 *transient* 快捷命令菜单——它是一个快捷命令面板，不是常驻操作面板。
 选择一个命令执行后就会回到表格。
@@ -255,8 +254,6 @@ special block，正文沿用 Org 的 `org-quote` 样式，block header 保留 `:
 | =M-x chai-export-highlights-copy= | 以纯文本复制高亮与评论 |
 | =M-x chai-export-highlights-copy-org= | 以 Org 格式复制高亮与评论 |
 | =M-x chai-export-heading= | 打开可编辑的临时 heading buffer |
-| =M-x chai-export-preview= | 打开可编辑的 Org 预览 buffer |
-| =M-x chai-export-preview-save= | 直接保存 Org 导出到预览文件 |
 | =M-x chai-store-notes= | 收集本文标记，稍后插入别处 |
 | =M-x chai-insert-stored-notes= | 在光标所在标题下插入已收集的标记 |
 | =M-x chai-context-panel-toggle= | 切换高亮概览面板 |
@@ -312,7 +309,13 @@ buffer 中。face 同时适配浅色/深色主题，你也可以自定义或新�
 
 ** 上下文面板
 
-按 =C-c p=（绑定后）切换侧边窗口，显示当前 buffer 所有高亮按类型分组。光标所在高亮的类型组会高亮显示，方便定位。
+运行 =M-x chai-context-panel-toggle=（或绑定后按 =C-c p=），在侧边窗口里按类型分组列出这本书的高亮，批注排在最后。光标所在高亮的类型组会突出显示。在面板里，=RET= 或鼠标点击跳到书中对应的位置，=n= / =p= 在条目之间移动，=q= 关闭面板。
+
+高亮和批注始终留在书里，不导出。面板读的是一张小表，记录每本书的每条高亮和批注在哪里：种类、类型、批注、行号、所在章节和一小段预览。这张表随你的操作即时更新：打开书、每次高亮或批注、保存书时都会记录；书在 Emacs 之外被改过，下次用到时会重新读这一本。表在两次启动之间保存在 =chai-marks-file= 里，和检索索引一样，删掉只需重新读取。
+
+不打开书也能看它的高亮：在书库表格里对着这本书按 =h=，或者运行 =M-x chai-show-book-marks= 选一本书（只列出有高亮或批注的书）。会打开同一个面板，高亮按书的章节标题排列；点其中一条，才会打开书并跳到那里。面板下方列出所有有高亮的书，=RET= 或点击一本，面板就换成这本书的高亮。
+
+其他包不用打开书就能查到一本书的高亮：=(chai-marks-book ID)= 返回 =:title=、=:file= 和 =:marks=。
 
 ** 自由评论块
 
@@ -563,13 +566,8 @@ Chai 区分*输入/存储语法*（阅读时直接写的标记）和*导出语�
 annotation 会作为 drawer 下方的普通文本输出。跨行原文保留在 heading 下方的普通正文中，连续文本直接放在 heading 标题中。
 
 =M-x chai-export-heading= 会把同样的条目放入可编辑的
-=*Chai Heading Export*= buffer。默认它保持为无文件的临时 buffer，整理后可以直接复制到
-其他笔记中。如果希望保存为固定文件，可设置 =chai-export-heading-file=；之后直接使用
-=C-x C-s= 保存，不需要每次重新选择路径。命令只关联文件路径，不会在打开 buffer 时提前写文件。
-
-=M-x chai-export-preview= 则把同样的导出结果放进可编辑的 =*Chai Export Preview*= buffer。该 buffer 会关联到 =~/.emacs.d/chai/exports/<源文件名>_chai.org=（可通过 =chai-export-preview-directory= 自定义），你可以直接编辑并按 =C-x C-s= 正常保存。预览命令本身不会写入文件。
-
-=M-x chai-export-preview-save= 会直接把同样的导出内容写入该预览文件。
+=*Chai Heading Export*= buffer。它是没有关联文件的临时 buffer，整理后把需要的部分复制到
+其他笔记中。Chai 不把导出写成文件：高亮和批注留在书里，由上下文面板在旁边显示。
 
 #+begin_example
 * [IMPORTANT] 原文高亮文本
@@ -627,8 +625,6 @@ annotation 文本
 | =M-x chai-insert-comment= | 插入 =#+BEGIN_CHAI_COMMENT= 块 |
 | =M-x chai-export-highlights-copy= | 以纯文本复制标记 |
 | =M-x chai-export-highlights-copy-org= | 以 Org 格式复制标记 |
-| =M-x chai-export-preview= | 打开可编辑的 Org 预览 buffer |
-| =M-x chai-export-preview-save= | 直接保存 Org 导出到预览文件 |
 | =M-x chai-store-notes= | 收集本文标记，稍后插入别处 |
 | =M-x chai-insert-stored-notes= | 在光标所在标题下插入已收集的标记 |
 | =M-x chai-context-panel-toggle= | 切换高亮概览面板 |
@@ -663,7 +659,7 @@ annotation 文本
 3. *高亮* —— 选中文字，运行 =M-x chai-highlight-region= 或
    =M-x chai-highlight-annotate=。
 4. *导出* —— 读完后运行 =M-x chai-store-notes=，到自己的笔记里运行
-   =M-x chai-insert-stored-notes=；或 =M-x chai-export-preview= 直接编辑并保存导出。
+   =M-x chai-insert-stored-notes=；或 =M-x chai-export-heading= 先整理再复制。
 
 * 与其他工具集成
 
@@ -694,6 +690,21 @@ Yibie <yibie@outlook.com>
 - 设计理念受 Zettelkasten 和渐进式总结法启发
 
 * Changelog
+
+** v3.0.0 (2026-12)
+
+- *ID 不再重复。* 生成新 ID 时，如果这一秒已被某本书占用，就顺延到下一个空闲的秒。以前同一秒内
+  导入的一批书共用一个 ID，=chai:= 链接打开哪本全凭顺序。没有 ID 前缀的文件如果带着别的书的
+  =:ID:=，收编时会换一个新的。
+- *长标题放得下。* 生成的文件名超过 250 字节时截短标题；以前这样的文件每次扫描都改名失败。
+- =M-x chai-show-book-marks= 只列出有高亮或批注的书；高亮按章节标题排列，面板下方的书单可以点选切换；两条高亮之间留一小段空（=chai-context-panel-entry-gap=）。
+- *高亮和批注留在书里。* =chai-marks.el= 记录每本书的高亮和批注在哪里，上下文面板可以
+  跳回原处：=RET= 或鼠标点击跳到条目，=n= / =p= 在条目之间移动。
+- *不再导出为文件。* 删除 =chai-export-preview=、=chai-export-preview-save=、
+  =chai-export-preview-directory= 和 =chai-export-heading-file=。复制到剪贴板、临时
+  heading buffer 和 stored notes 保留。
+- 所有面向用户的提示改为英文，包括 =chai-ask= 回答界面、引用标签和默认的模型指令
+  （回答语言仍跟随提问语言）。
 
 ** v2.1.0 (2026-09)
 

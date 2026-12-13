@@ -132,27 +132,63 @@ default and is not shown."
 ;; - chai-library-table-column-widths: for configurable column widths
 ;; These are not currently used but kept for backward compatibility.
 
-(defun chai-library--generate-id (&optional time)
-  "Generate an ID from TIME, or the current time when TIME is nil."
-  (format-time-string chai-library-id-format (or time (current-time))))
+(defun chai-library--taken-ids (&optional except-id)
+  "Return a table of the IDs that name files in the Library.
+Every caller of `chai-library--generate-id' renames or creates its file
+before asking again, so the directory is the whole answer.  Do not include
+EXCEPT-ID when generating a replacement ID for an already-managed file."
+  (let ((ids (make-hash-table :test 'equal)))
+    (when (and (stringp chai-library-directory)
+               (file-directory-p chai-library-directory))
+      (dolist (name (directory-files chai-library-directory nil "__" t))
+        (when (string-match "\\`\\([^_]+\\)__" name)
+          (let ((id (match-string 1 name)))
+            (unless (equal id except-id)
+              (puthash id t ids))))))
+    ids))
+
+(defun chai-library--generate-id (&optional time except-id)
+  "Generate a new ID string using `chai-library-id-format'.
+The ID is the current time; when a book already has it, the next free
+second is used.  Without this a batch imported within one second shared
+a single ID, and a `chai:' link to it opened whichever came first.
+TIME is the starting time; EXCEPT-ID is an existing file ID being replaced."
+  (let ((taken (chai-library--taken-ids except-id))
+        (time (or time (current-time)))
+        (tries 0)
+        id)
+    (while (gethash (setq id (format-time-string chai-library-id-format time))
+                    taken)
+      (when (> (setq tries (1+ tries)) 3600)
+        (error "Chai Library: no free ID within an hour of %s" id))
+      (setq time (time-add time 1)))
+    id))
 
 (defun chai-library--created-time (created)
   "Convert CREATED Org timestamp text to an Emacs time value."
   (when (and (stringp created) (not (string-empty-p created)))
     (org-time-string-to-time created)))
 
-(defun chai-library--id-for-file (file-path metadata existing-id)
-  "Return the ID for FILE-PATH from METADATA, EXISTING-ID, or file mtime.
-When a CREATED property exists, it takes precedence so changing that
-property changes the managed ID on the next rename."
+(defun chai-library--free-id-p (id)
+  "Return ID when it is a valid Chai ID that no book has yet, else nil."
+  (and (stringp id)
+       (string-match-p chai-library-id-regexp id)
+       (not (gethash id (chai-library--taken-ids)))
+       id))
+
+(defun chai-library--id-for-file (file-path metadata id-from-name id-from-meta)
+  "Choose a unique ID for FILE-PATH from METADATA and its existing IDs.
+A CREATED timestamp takes precedence.  Otherwise keep a valid filename ID,
+then a free metadata ID, and finally derive an ID from the file's mtime."
   (if-let* ((created-time (chai-library--created-time
-                           (plist-get metadata :created))))
-      (chai-library--generate-id created-time)
-    (or (and (stringp existing-id)
-             (string-match-p chai-library-id-regexp existing-id)
-             existing-id)
-        (chai-library--generate-id
-         (file-attribute-modification-time (file-attributes file-path))))))
+                          (plist-get metadata :created))))
+      (chai-library--generate-id created-time id-from-name)
+    (or (and (stringp id-from-name)
+            (string-match-p chai-library-id-regexp id-from-name)
+            id-from-name)
+       (chai-library--free-id-p id-from-meta)
+       (chai-library--generate-id
+        (file-attribute-modification-time (file-attributes file-path))))))
 
 (defun chai-library--normalize-metadata-string (s)
   "Normalize metadata string S.
@@ -345,10 +381,10 @@ If the file has no headline, creates one with the ID in a PROPERTIES drawer."
          (meta (chai-library--read-file-metadata file-path))
          (id-from-meta (plist-get meta :id))
          (id (or (and (stringp preferred-id)
-                (string-match-p chai-library-id-regexp preferred-id)
-                preferred-id)
-              (chai-library--id-for-file
-               file-path meta (or id-from-name id-from-meta)))))
+                      (string-match-p chai-library-id-regexp preferred-id)
+                      preferred-id)
+                 (chai-library--id-for-file
+                  file-path meta id-from-name id-from-meta))))
     ;; Use new function that handles files without headlines
     (chai-library--ensure-book-structure file-path id)
     id))
@@ -531,8 +567,25 @@ Used by `chai:' links."
       :created created-time
        :modified mod-time))))
 
+(defconst chai-library--filename-max-bytes 250
+  "Most bytes a generated file name may take.
+File systems stop at 255; a tweet saved whole as a title went past it, and
+the rename failed every time the Library was scanned.")
+
+(defun chai-library--truncate-bytes (string bytes)
+  "Return STRING cut at a character boundary to at most BYTES in UTF-8."
+  (let ((end (length string)))
+    (while (and (> end 0)
+                (> (string-bytes (encode-coding-string
+                                  (substring string 0 end) 'utf-8))
+                   bytes))
+      (setq end (1- end)))
+    (substring string 0 end)))
+
 (defun chai-library--generate-filename (book)
-  "Generate standard filename from BOOK struct."
+  "Generate standard filename from BOOK struct.
+The title is shortened when the whole name would not fit
+`chai-library--filename-max-bytes'."
   (let* ((safe-author (chai-library--sanitize-filename-component
                        (chai-book-author book) ""))
          (safe-title (chai-library--sanitize-filename-component
@@ -543,10 +596,14 @@ Used by `chai:' links."
          (state-part (or (chai-library--format-state-suffix
                           (chai-book-status book)
                           (chai-book-rating book))
-                         "")))
-    (if (string-empty-p safe-author)
-        (format "%s__%s%s%s.org" (chai-book-id book) safe-title kw-part state-part)
-      (format "%s__%s__%s%s%s.org" (chai-book-id book) safe-author safe-title kw-part state-part))))
+                         ""))
+         (head (if (string-empty-p safe-author)
+                   (format "%s__" (chai-book-id book))
+                 (format "%s__%s__" (chai-book-id book) safe-author)))
+         (tail (concat kw-part state-part ".org"))
+         (room (- chai-library--filename-max-bytes
+                  (string-bytes (encode-coding-string (concat head tail) 'utf-8)))))
+    (concat head (chai-library--truncate-bytes safe-title (max room 1)) tail)))
 
 (defun chai-library--rename-to-managed (file-path &optional dry-run)
   "Rename FILE-PATH to the managed Chai filename format.
@@ -564,7 +621,7 @@ modifications."
            (id-from-name (and parsed (nth 0 parsed)))
            (id-from-meta (plist-get meta :id))
            (id (chai-library--id-for-file
-                file-path meta (or id-from-name id-from-meta))))
+                file-path meta id-from-name id-from-meta)))
       (if (and parsed (equal id id-from-name))
           (cons 'managed nil)
         (let* ((title (plist-get meta :title))
@@ -774,7 +831,7 @@ With prefix arg SINGLE-FILE, prompt to select a single file to import."
       (let ((files (seq-filter (lambda (f) (not (string-prefix-p "." f)))
                                (directory-files chai-library-import-inbox nil nil t))))
         (when (null files)
-          (user-error "Inbox 为空: %s" chai-library-import-inbox))))
+          (user-error "Inbox is empty: %s" chai-library-import-inbox))))
     
     ;; Setup buffer
     (with-current-buffer buf

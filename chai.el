@@ -27,9 +27,11 @@
 (require 'ob-core)
 (require 'cl-lib)
 (require 'subr-x)
+(require 'chai-marks)
 
 (declare-function chirp-entry-at-point "chirp-core")
 (declare-function chai-library--parse-managed-filename "chai-library")
+(declare-function chai-library-get-book-at-point "chai-library-table")
 (defvar eww-current-title)
 (defvar eww-current-url)
 
@@ -39,18 +41,25 @@
   "Customization group for Chai (拆) package."
   :group 'org)
 
-(defcustom chai-export-preview-directory
-  (expand-file-name "chai/exports/" user-emacs-directory)
-  "Directory where `chai-export-preview' suggests saving preview files.
-Each preview file is named `<source-file-base>_chai.org'."
-  :type 'directory
+(defcustom chai-context-panel-entry-gap 0.4
+  "Height of the blank line between two entries of the context panel.
+A share of a line's height; nil puts no gap.  The gap goes between
+entries, not inside one: `line-spacing' would also split a long
+highlight wrapped over several lines, and its background with it."
+  :type '(choice (const :tag "No gap" nil) number)
   :group 'chai)
 
-(defcustom chai-export-heading-file nil
-  "Optional file associated with the temporary `chai-export-heading' buffer.
-When nil, the buffer remains unsaved and can be copied into another note.
-When set, normal Emacs saving writes the edited heading export to this file."
-  :type '(choice (const :tag "Keep as temporary buffer" nil) file)
+(defcustom chai-context-books-height 0.3
+  "Height of the list of marked books below the panel.
+A number below 1 is a share of the frame; an integer is a count of lines."
+  :type 'number
+  :group 'chai)
+
+(defcustom chai-context-panel-width 0.4
+  "Width of the context panel.
+A number below 1 is a fraction of the frame's width; an integer is columns."
+  :type '(choice (float :tag "Fraction of the frame")
+                 (integer :tag "Columns"))
   :group 'chai)
 
 (defcustom chai-stored-notes-keep-after-insertion nil
@@ -697,7 +706,9 @@ PATH format is either \\='TYPE\\=' or \\='TYPE:NOTE\\='."
   (let ((entries (chai--collect-entries)))
     (chai-clear-annotations)
     (chai--render-note-overlays entries (point-min) (point-max))
-    (chai--render-block-highlights entries)))
+    (chai--render-block-highlights entries)
+    ;; The same parse tells the table of marks where they are now.
+    (chai-marks-note-entries entries)))
 
 ;;;###autoload
 (defun chai-refresh-annotations ()
@@ -712,16 +723,22 @@ PATH format is either \\='TYPE\\=' or \\='TYPE:NOTE\\='."
   "Buffer name for the chai context panel.")
 
 (defvar-local chai--context-panel-source-buf nil
-  "The main buffer that the context panel is reflecting.")
+  "In a book, the book itself; in the panel, the book it shows.
+In the panel it is the book's file name instead when the book is not open.")
+
+(defvar-local chai--context-panel-drawn nil
+  "In the panel, the book, marks and current type it was last drawn from.")
 
 (defvar-local chai--context-panel-timer nil
   "Idle timer for debounced context panel updates.")
 
 (defun chai--install-context-menu-keys ()
   "Install Chai's context menu keys in the current buffer."
-  (when (boundp 'context-menu-mode-map)
+  (when (boundp 'context-menu-entry)
     (let ((map (copy-keymap (current-local-map))))
-      (define-key map [down-mouse-3] (lookup-key context-menu-mode-map [down-mouse-3]))
+      ;; The entry itself: `lookup-key' would run its :filter, which needs a
+      ;; live window, and a buffer made by a timer or process has none.
+      (define-key map [down-mouse-3] context-menu-entry)
       (define-key map [mouse-3] #'ignore)
       (use-local-map map))))
 
@@ -833,6 +850,7 @@ Otherwise, wrap the active region or insert an empty block at point."
                 "#+BEGIN_CHAI_COMMENT\n#+END_CHAI_COMMENT\n"
               (format "#+BEGIN_CHAI_COMMENT\n%s\n#+END_CHAI_COMMENT\n" body)))
     (chai--after-org-structure-change)
+    (chai-marks-note-buffer)
     (forward-line -1)
     (when empty-p
       (end-of-line))))
@@ -844,66 +862,224 @@ Otherwise, wrap the active region or insert an empty block at point."
   (when (string-empty-p (string-trim text))
     (user-error "Comment cannot be empty"))
   (insert (format "#+BEGIN_CHAI_COMMENT\n%s\n#+END_CHAI_COMMENT\n" text))
-  (chai--after-org-structure-change))
+  (chai--after-org-structure-change)
+  (chai-marks-note-buffer))
 
 (defun chai--current-highlight-type ()
   "Return the Chai highlight type at point, or nil."
   (plist-get (chai--highlight-entry-at-point) :type))
 
-(defun chai--render-context-panel (highlights current-type)
-  "Render HIGHLIGHTS grouped by type into the context panel buffer.
-CURRENT-TYPE is the type at point, used for highlighting the group header."
+(defvar chai-context-panel-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'chai-context-panel-visit)
+    (define-key map [mouse-1] #'chai-context-panel-visit)
+    (define-key map (kbd "n") #'chai-context-panel-next)
+    (define-key map (kbd "p") #'chai-context-panel-previous)
+    (define-key map (kbd "q") #'chai-context-panel-toggle)
+    map)
+  "Keymap of the Chai context panel.")
+
+(define-derived-mode chai-context-panel-mode special-mode "Chai Context"
+  "The highlights and comments of one book, each a way back to its place.
+\\{chai-context-panel-mode-map}"
+  (setq-local truncate-lines nil)
+  (setq-local cursor-type nil))
+
+(defun chai--context-panel-marks (buffer)
+  "Return the marks the panel shows for BUFFER.
+A Library book's come from the table of marks; any other Org buffer is
+parsed as it is."
+  (with-current-buffer buffer
+    (if-let* ((id (chai-marks--book-id buffer-file-name)))
+        (plist-get (chai-marks-book id) :marks)
+      (chai-marks--from-entries (chai--collect-entries)))))
+
+(defun chai--context-panel-groups (marks)
+  "Return MARKS as ((TYPE . MARKS) ...): highlight types first, comments last.
+Types follow `chai-highlight-types'; a type it lacks comes after them."
+  (let* ((highlights (cl-remove-if-not
+                      (lambda (mark) (eq (plist-get mark :kind) 'highlight))
+                      marks))
+         (comments (cl-remove-if-not
+                    (lambda (mark) (eq (plist-get mark :kind) 'comment))
+                    marks))
+         (types (append (mapcar #'car chai-highlight-types)
+                        (cl-remove-if
+                         (lambda (type) (assoc type chai-highlight-types))
+                         (delete-dups
+                          (mapcar (lambda (mark) (plist-get mark :type))
+                                  highlights)))))
+         groups)
+    (dolist (type types)
+      (when-let* ((members (cl-remove-if-not
+                            (lambda (mark) (equal (plist-get mark :type) type))
+                            highlights)))
+        (push (cons type members) groups)))
+    (when comments
+      (push (cons 'comment comments) groups))
+    (nreverse groups)))
+
+(defun chai--render-context-panel (marks current-type source &optional title)
+  "Draw MARKS of the book SOURCE in the context panel and return the panel.
+SOURCE is the book's buffer, or its file name when it is not open.
+CURRENT-TYPE, the type at point in SOURCE, has its group header stand out.
+TITLE, when given, heads the panel: the book is not beside it to say
+which one this is.  It is drawn in the text, since a side window's mode
+line is often hidden.  The book not being beside it either to show where
+a mark sits, the marks are then laid out under the book's headings, in
+the book's order, instead of by type.
+Each entry carries its position in SOURCE, so it leads back there."
   (let ((buf (get-buffer-create chai--context-panel-buf-name))
-        (groups '()))
-    (dolist (type-def chai-highlight-types)
-      (let* ((type    (car type-def))
-             (entries (cl-remove-if-not
-                       (lambda (h) (string= (plist-get h :type) type))
-                       highlights)))
-        (when entries
-          (push (cons type entries) groups))))
-    (setq groups (nreverse groups))
+        (drawn (list source marks current-type title)))
     (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (dolist (group groups)
-          (let* ((type    (car group))
-                 (entries (cdr group))
-                 (face    (or (cdr (assoc type chai-highlight-types)) 'default))
-                 (header-face (if (string= type current-type)
-                                  `(:inherit ,face :inverse-video t :weight bold)
-                                `(:inherit ,face :weight bold))))
-            (insert (propertize (format " %s (%d)\n" (upcase type) (length entries))
-                                'face header-face))
-            (dolist (entry entries)
-              (let* ((note (plist-get entry :note))
-                     (text (plist-get entry :text))
-                     (lnum (plist-get entry :line)))
-                (insert (propertize (format "  L%-4d " lnum)
-                                    'face '(:foreground "#666666")))
-                (insert (propertize text 'face `(:inherit ,face)))
-                (insert "\n")
-                (when note
-                  (insert (propertize (format "        %s\n" note)
-                                      'face '(:foreground "#888888"
-                                              :slant italic
-                                              :height 0.9))))))
-            (insert "\n")))))
+      (unless (derived-mode-p 'chai-context-panel-mode)
+        (chai-context-panel-mode))
+      (let ((same-book (equal source chai--context-panel-source-buf)))
+        (setq chai--context-panel-source-buf source)
+        ;; Redrawing what is already there would only reset the panel's scroll.
+        (unless (equal drawn chai--context-panel-drawn)
+          (setq chai--context-panel-drawn drawn)
+          (let ((inhibit-read-only t)
+                (line (if same-book (line-number-at-pos) 1)))
+            (erase-buffer)
+            (when (and title (not (string-empty-p title)))
+              (insert (propertize (concat " " title) 'face '(:weight bold :height 1.1))
+                      "\n\n"))
+            (if title
+                (chai--context-panel-insert-by-heading marks)
+              (dolist (group (chai--context-panel-groups marks))
+                (let* ((type (car group))
+                       (comment-p (eq type 'comment))
+                       (face (if comment-p
+                                 'font-lock-comment-face
+                               (or (cdr (assoc type chai-highlight-types)) 'default))))
+                  (insert (propertize (format " %s (%d)\n"
+                                              (if comment-p "COMMENT" (upcase type))
+                                              (length (cdr group)))
+                                      'face (if (equal type current-type)
+                                                `(:inherit ,face :inverse-video t :weight bold)
+                                              `(:inherit ,face :weight bold))))
+                  (dolist (mark (cdr group))
+                    (chai--context-panel-insert-mark mark face))
+                  (insert "\n"))))
+            (goto-char (point-min))
+            (forward-line (1- line))))))
     buf))
 
+(defun chai--context-panel-mark-face (mark)
+  "Return the face MARK is drawn with: its highlight type's, or a comment's."
+  (if (eq (plist-get mark :kind) 'comment)
+      'font-lock-comment-face
+    (or (cdr (assoc (plist-get mark :type) chai-highlight-types)) 'default)))
+
+(defun chai--context-panel-insert-mark (mark face)
+  "Insert MARK in FACE, with its line, its note, and the way back to it."
+  (let ((start (point))
+        (note (plist-get mark :note)))
+    (insert (propertize (format "  L%-4d " (or (plist-get mark :line) 0))
+                        'face 'shadow))
+    (insert (propertize (or (plist-get mark :preview) "")
+                        'face `(:inherit ,face))
+            "\n")
+    (when (and note (not (string-empty-p note)))
+      (insert (propertize (format "        %s\n" note)
+                          'face '(:inherit shadow :slant italic))))
+    (add-text-properties
+     start (point)
+     ;; A value of its own: neighbours sharing one `eq' value light up
+     ;; together under the mouse, as one region.
+     (list 'chai-mark-pos (plist-get mark :beg)
+           'mouse-face (list 'highlight)
+           'help-echo "RET or click: go to it in the book"))
+    (when chai-context-panel-entry-gap
+      (insert (propertize "\n" 'face `(:height ,chai-context-panel-entry-gap))))))
+
+(defun chai--context-panel-insert-by-heading (marks)
+  "Insert MARKS in the book's order under the headings that hold them.
+Only the part of a heading path that changed from the mark before is
+written, indented by its level, so the panel reads like the book's
+contents with the marks filled in."
+  (let (previous started)
+    (dolist (mark (sort (copy-sequence marks)
+                        (lambda (a b) (< (or (plist-get a :beg) 0)
+                                         (or (plist-get b :beg) 0)))))
+      (let* ((path (plist-get mark :outline))
+             (differ (cl-mismatch previous path :test #'equal)))
+        (when differ
+          ;; Back under a heading after its subheadings: name it again, or
+          ;; the mark would read as the last subheading's.
+          (let ((from (if (and path (>= differ (length path)))
+                          (1- (length path))
+                        differ)))
+            (when (and (= from 0) path started)
+              (insert "\n"))
+            (cl-loop for depth from from below (length path)
+                     do (insert (propertize
+                                 (format " %s%s\n"
+                                         (make-string (* 2 depth) ?\s)
+                                         (nth depth path))
+                                 'face (if (= depth 0)
+                                           '(:weight bold :height 1.05)
+                                         'bold))))))
+        (setq previous path
+              started t)
+        (chai--context-panel-insert-mark mark (chai--context-panel-mark-face mark))))))
+
+(defun chai-context-panel-visit (&optional event)
+  "Go to the highlight or comment on this line of the panel, in its book.
+EVENT is the click, when there was one."
+  (interactive (list last-nonmenu-event))
+  (when (mouse-event-p event)
+    (posn-set-point (event-end event)))
+  (let ((pos (get-text-property (point) 'chai-mark-pos))
+        (source chai--context-panel-source-buf))
+    (unless pos
+      (user-error "No highlight or comment on this line"))
+    (when (stringp source)
+      (unless (file-exists-p source)
+        (user-error "The book this panel showed is gone: %s" source))
+      (setq source (find-file-noselect source))
+      (setq chai--context-panel-source-buf source))
+    (unless (buffer-live-p source)
+      (user-error "The book this panel showed is no longer open"))
+    (select-window (or (get-buffer-window source) (display-buffer source)))
+    (goto-char (min pos (point-max)))
+    (when (derived-mode-p 'org-mode)
+      (org-reveal))
+    (recenter)))
+
+(defun chai-context-panel-next ()
+  "Move to the next highlight or comment in the panel."
+  (interactive)
+  (let ((pos (point)))
+    (when (get-text-property pos 'chai-mark-pos)
+      (setq pos (next-single-property-change pos 'chai-mark-pos)))
+    (when (and pos (not (get-text-property pos 'chai-mark-pos)))
+      (setq pos (next-single-property-change pos 'chai-mark-pos)))
+    (if pos (goto-char pos) (message "No more entries"))))
+
+(defun chai-context-panel-previous ()
+  "Move to the previous highlight or comment in the panel."
+  (interactive)
+  (let ((pos (point)))
+    (when (get-text-property pos 'chai-mark-pos)
+      (setq pos (previous-single-property-change (1+ pos) 'chai-mark-pos)))
+    (setq pos (and pos (> pos (point-min))
+                   (previous-single-property-change pos 'chai-mark-pos)))
+    (when (and pos (not (get-text-property pos 'chai-mark-pos)))
+      (setq pos (previous-single-property-change pos 'chai-mark-pos)))
+    (if pos (goto-char pos) (message "No earlier entries"))))
+
 (defun chai--update-context-panel ()
-  "Update the context panel to reflect the current buffer state."
+  "Redraw the context panel from the book it reflects, when it is shown."
   (when (and chai--context-panel-source-buf
-             (buffer-live-p chai--context-panel-source-buf))
-    (let* ((highlights    (with-current-buffer chai--context-panel-source-buf
-                            (chai--collect-highlights)))
-           (current-type  (with-current-buffer chai--context-panel-source-buf
-                            (chai--current-highlight-type)))
-           (panel-buf     (chai--render-context-panel highlights current-type))
-           (panel-win     (get-buffer-window panel-buf)))
-      (when panel-win
-        (with-selected-window panel-win
-          (goto-char (point-min)))))))
+             (buffer-live-p chai--context-panel-source-buf)
+             (get-buffer-window chai--context-panel-buf-name t))
+    (let ((source chai--context-panel-source-buf))
+      (chai--render-context-panel
+       (chai--context-panel-marks source)
+       (with-current-buffer source (chai--current-highlight-type))
+       source))))
 
 (defun chai--schedule-context-update ()
   "Debounced trigger for context panel update."
@@ -914,29 +1090,226 @@ CURRENT-TYPE is the type at point, used for highlighting the group header."
 
 ;;;###autoload
 (defun chai-context-panel-toggle ()
-  "Toggle the chai context panel side window."
+  "Show or hide the highlights and comments of this book beside it.
+In the panel, RET or a click goes to an entry in the book, and \\`n' and
+\\`p' move between entries."
   (interactive)
   (let ((panel-win (get-buffer-window chai--context-panel-buf-name)))
     (cond
      (panel-win
-      (delete-window panel-win)
-      (remove-hook 'post-command-hook #'chai--schedule-context-update t))
+      (let ((source (buffer-local-value 'chai--context-panel-source-buf
+                                        (window-buffer panel-win))))
+        (chai--book-list-close)
+        (delete-window panel-win)
+        (when (buffer-live-p source)
+          (with-current-buffer source
+            (remove-hook 'post-command-hook #'chai--schedule-context-update t)))))
      (t
       (setq chai--context-panel-source-buf (current-buffer))
-      (let ((win (display-buffer-in-side-window
-                  (get-buffer-create chai--context-panel-buf-name)
-                  '((side . right)
-                    (window-width . 35)
-                    (slot . 0)))))
+      ;; Following an open book, the panel is about that book alone.
+      (chai--book-list-close)
+      (let* ((source (current-buffer))
+             (buf (chai--render-context-panel
+                   (chai--context-panel-marks source)
+                   (chai--current-highlight-type)
+                   source))
+             (win (display-buffer-in-side-window
+                   buf `((side . right) (window-width . ,chai-context-panel-width)
+                         (slot . 0)))))
         (with-selected-window win
           (setq-local mode-line-format
                       (list (propertize " Chai Context" 'face '(:weight bold))))
-          (setq-local header-line-format nil)
-          (setq-local cursor-type nil)
-          (setq-local truncate-lines nil)
-          (read-only-mode 1)))
-      (chai--update-context-panel)
+          (setq-local header-line-format nil)))
       (add-hook 'post-command-hook #'chai--schedule-context-update nil t)))))
+
+;;;###autoload
+(defun chai-show-book-marks (file)
+  "Show the highlights and comments of the book in FILE without opening it.
+In the Library table the book is the one at point; elsewhere it is asked
+for.  The marks come from the table of marks; a click on one opens the
+book there.  Below the panel the books that hold marks are listed; one
+of them shows its marks in the panel instead."
+  (interactive
+   (list (if-let* (((derived-mode-p 'chai-library-mode))
+                   (book (chai-library-get-book-at-point)))
+             (chai-book-file-path book)
+           (chai--read-book-file))))
+  (chai--show-book-marks file (chai--marked-book-files)))
+
+(defun chai--show-book-marks (file books)
+  "Show the marks of the book in FILE, and BOOKS, file names, listed below.
+Return the panel's window."
+  (let* ((id (or (chai-marks--book-id file)
+                 (user-error "Not a book of the Chai Library: %s" file)))
+         (record (chai-marks-book id file))
+         (marks (plist-get record :marks))
+         (open (find-buffer-visiting file))
+         (old (when-let* ((panel (get-buffer chai--context-panel-buf-name)))
+                (buffer-local-value 'chai--context-panel-source-buf panel))))
+    (unless marks
+      (user-error "%s has no highlights or comments" (plist-get record :title)))
+    ;; A book whose panel followed it would draw itself over this one.
+    (when (buffer-live-p old)
+      (with-current-buffer old
+        (remove-hook 'post-command-hook #'chai--schedule-context-update t)))
+    (let* ((buf (chai--render-context-panel marks nil (or open (expand-file-name file))
+                                            (plist-get record :title)))
+           (win (display-buffer-in-side-window
+                 buf `((side . right) (window-width . ,chai-context-panel-width)
+                       (slot . 0))))
+           (name (file-name-nondirectory file))
+           (list-win (display-buffer-in-side-window
+                      (chai--render-book-list
+                       (if (member name books) books (cons name books))
+                       name)
+                      `((side . right) (slot . 1)
+                        (window-height . ,chai-context-books-height)))))
+      (with-selected-window win
+        (setq-local mode-line-format
+                    (list (propertize " Chai Context" 'face '(:weight bold))))
+        (setq-local header-line-format nil))
+      (with-selected-window list-win
+        (setq-local mode-line-format
+                    (list (propertize " Marked books" 'face '(:weight bold))))
+        (setq-local header-line-format nil))
+      win)))
+
+;;; Context Panel - the books that hold marks
+
+(defvar chai--book-list-buf-name "*chai-books*"
+  "Buffer name for the list of the books that hold marks.")
+
+(defvar-local chai--book-list-files nil
+  "In the list, the file names it shows, kept to switch without asking again.")
+
+(defvar chai-book-list-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'chai-book-list-show)
+    (define-key map [mouse-1] #'chai-book-list-show)
+    (define-key map (kbd "n") #'next-line)
+    (define-key map (kbd "p") #'previous-line)
+    (define-key map (kbd "q") #'chai-context-panel-toggle)
+    map)
+  "Keymap of the list of marked books.")
+
+(define-derived-mode chai-book-list-mode special-mode "Chai Books"
+  "The books that hold marks; one of them shows its marks in the panel above.
+\\{chai-book-list-mode-map}"
+  (setq-local truncate-lines t))
+
+(defun chai--render-book-list (files current)
+  "List FILES, Library file names, with CURRENT marked; return the buffer."
+  (require 'chai-library)
+  (let ((buf (get-buffer-create chai--book-list-buf-name)))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'chai-book-list-mode)
+        (chai-book-list-mode))
+      ;; One book a line: `global-visual-line-mode', turned on after the
+      ;; mode's body ran, would wrap a long title over many.
+      (when (bound-and-true-p visual-line-mode)
+        (visual-line-mode -1))
+      (setq truncate-lines t)
+      (setq chai--book-list-files files)
+      (let ((inhibit-read-only t)
+            here)
+        (erase-buffer)
+        (dolist (name files)
+          ;; The title the book gives itself, when its marks were read;
+          ;; else the file name's, whose spaces became hyphens.
+          (let* ((parsed (chai-library--parse-managed-filename name))
+                 (record (gethash (car parsed) (chai-marks--table)))
+                 (unhyphen (lambda (text)
+                             (and text (replace-regexp-in-string "-" " " text))))
+                 (author (funcall unhyphen (nth 1 parsed)))
+                 (title (let ((recorded (plist-get record :title)))
+                          ;; A recorded title taken from the file name
+                          ;; still has its hyphens.
+                          (if (and recorded (not (equal recorded (nth 2 parsed))))
+                              recorded
+                            (or (funcall unhyphen (nth 2 parsed))
+                                (file-name-base name)))))
+                 (current-p (equal name current)))
+            (when current-p (setq here (point)))
+            (insert (propertize
+                     (concat (if current-p " ▶ " "   ")
+                             title
+                             (if (and author (not (string-empty-p author)))
+                                 (propertize (concat "  " author) 'face 'shadow)
+                               "")
+                             "\n")
+                     'chai-book-file (expand-file-name name chai-library-directory)
+                     'face (and current-p 'bold)
+                     ;; See `chai--context-panel-insert-mark'.
+                     'mouse-face (list 'highlight)
+                     'help-echo "RET or click: show this book's marks"))))
+        (goto-char (or here (point-min)))
+        (when-let* ((win (get-buffer-window buf t)))
+          (set-window-point win (point)))))
+    buf))
+
+(defun chai-book-list-show (&optional event)
+  "Show in the panel the marks of the book on this line.
+EVENT is the click, when there was one."
+  (interactive (list last-nonmenu-event))
+  (when (mouse-event-p event)
+    (posn-set-point (event-end event)))
+  (let ((file (or (get-text-property (line-beginning-position) 'chai-book-file)
+                  (user-error "No book on this line"))))
+    (chai--show-book-marks file chai--book-list-files)))
+
+(defun chai--book-list-close ()
+  "Close the list of marked books, when it is shown."
+  (when-let* ((win (get-buffer-window chai--book-list-buf-name t)))
+    (delete-window win)))
+
+(declare-function chai-index-marked-files "chai-index")
+
+(defun chai--marked-book-files ()
+  "Return the file names of the Library books holding a highlight or comment.
+Two sources answer: the search index knows the books marked before the
+table of marks existed, the table knows what changed since the index was
+built.  A book the table has read as its file stands overrides the index.
+Books are matched by file.  A file the index knows under a name it no
+longer has (a status change renames it) is found by its ID, but only when
+no other book shares that ID: books imported in one batch can."
+  (let ((by-id (make-hash-table :test 'equal))
+        (marked (make-hash-table :test 'equal))
+        files)
+    (dolist (name (directory-files chai-library-directory nil "\\.org\\'"))
+      (when-let* ((id (chai-marks--book-id
+                       (expand-file-name name chai-library-directory))))
+        (push name (gethash id by-id))))
+    (cl-flet ((name-of (path)
+                (let ((path (expand-file-name path)))
+                  (when (chai-marks--book-id path)
+                    (if (file-exists-p path)
+                        (file-name-nondirectory path)
+                      (let ((same (gethash (chai--export-source-id path) by-id)))
+                        (and same (null (cdr same)) (car same))))))))
+      (when (require 'chai-index nil t)
+        (dolist (path (chai-index-marked-files))
+          (when-let* ((name (name-of path)))
+            (puthash name t marked))))
+      (maphash (lambda (_id record)
+                 (when-let* ((file (plist-get record :file))
+                             ((file-exists-p file))
+                             (name (name-of file)))
+                   (cond ((plist-get record :marks) (puthash name t marked))
+                         ((chai-marks--current-p record) (remhash name marked)))))
+               (chai-marks--table)))
+    (maphash (lambda (name _) (push name files)) marked)
+    ;; IDs are timestamps, so the most recently added books come first.
+    (sort files #'string>)))
+
+(defun chai--read-book-file ()
+  "Ask for a book of the Library that holds marks and return its path."
+  (let ((files (chai--marked-book-files)))
+    (unless files
+      (user-error "No book in %s has highlights or comments yet"
+                  chai-library-directory))
+    (let ((completion-ignore-case t))
+      (expand-file-name (completing-read "Show marks of book: " files nil t)
+                        chai-library-directory))))
 
 ;;; Export - Highlights
 
@@ -1085,16 +1458,6 @@ non-nil, demotes every rendered heading by that many levels."
         (concat (string-join (nreverse entries) "\n\n") "\n")
       "")))
 
-(defun chai--export-preview-file-name (source-file)
-  "Return the preview file path for SOURCE-FILE.
-The name is `<source-file-base>_chai.org' under
-`chai-export-preview-directory'."
-  (unless source-file
-    (user-error "Source buffer has no file name"))
-  (expand-file-name
-   (concat (file-name-base source-file) "_chai.org")
-   chai-export-preview-directory))
-
 (defun chai--export-items-as-text (items &optional file-path)
   "Render ITEMS into plain text.
 ITEMS is a list of plists representing highlights and comments.  FILE-PATH is
@@ -1157,9 +1520,8 @@ Scope selection precedence:
 ;;;###autoload
 (defun chai-export-heading (&optional scope)
   "Open the current Chai export in an editable Org heading buffer.
-SCOPE selection mirrors `chai-export-highlights-copy-org'.  When
-`chai-export-heading-file' is set, associate the buffer with that file so
-normal Emacs saving writes the edited export there."
+SCOPE selection mirrors `chai-export-highlights-copy-org'.  The buffer is
+never a file: copy what you need into your own notes."
   (interactive
    (list (cond
           ((use-region-p) 'region)
@@ -1174,72 +1536,12 @@ normal Emacs saving writes the edited export there."
         (when (and (buffer-modified-p)
                    (not (y-or-n-p "Heading export has unsaved edits; replace it? ")))
           (user-error "Heading export update cancelled"))
-        (when buffer-file-name
-          (set-visited-file-name nil t))
         (erase-buffer)
         (insert out)
         (org-mode)
         (org-set-regexps-and-options)
-        (when (and chai-export-heading-file
-                   (not (string-empty-p chai-export-heading-file)))
-          (set-visited-file-name (expand-file-name chai-export-heading-file)
-                                 t nil))
-        (rename-buffer "*Chai Heading Export*" t)
         (set-buffer-modified-p t)))
     (pop-to-buffer buf)))
-
-;;;###autoload
-(defun chai-export-preview (&optional scope)
-  "Open an editable Org preview buffer of the current Chai export.
-SCOPE selection mirrors `chai-export-highlights-copy-org':
-- Active region exports the region.
-- With prefix arg, exports the current subtree.
-- Otherwise exports the whole buffer."
-  (interactive
-   (list (cond
-          ((use-region-p) 'region)
-          (current-prefix-arg 'subtree)
-          (t 'buffer))))
-  (let* ((source-file (buffer-file-name))
-         (items (chai--collect-items-in-scope scope))
-         (out (chai--export-items-as-org items source-file))
-         (preview-file (chai--export-preview-file-name source-file))
-         (buf (get-buffer-create "*Chai Export Preview*")))
-    (unless (file-directory-p chai-export-preview-directory)
-      (make-directory chai-export-preview-directory t))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (when (and (buffer-modified-p)
-                   (not (y-or-n-p "Preview buffer has unsaved edits; replace it? ")))
-          (user-error "Preview update cancelled"))
-        (erase-buffer)
-        (insert out)
-        (org-mode)
-        (org-set-regexps-and-options)
-        (set-visited-file-name preview-file t nil)
-        (rename-buffer "*Chai Export Preview*" t)
-        (set-buffer-modified-p t)))
-    (pop-to-buffer buf)))
-
-;;;###autoload
-(defun chai-export-preview-save (&optional scope)
-  "Write the current Chai Org export directly to its preview file.
-Uses the same scope and file naming as `chai-export-preview'."
-  (interactive
-   (list (cond
-          ((use-region-p) 'region)
-          (current-prefix-arg 'subtree)
-          (t 'buffer))))
-  (let* ((source-file (buffer-file-name))
-         (items (chai--collect-items-in-scope scope))
-         (out (chai--export-items-as-org items source-file))
-         (preview-file (chai--export-preview-file-name source-file)))
-    (unless (file-directory-p chai-export-preview-directory)
-      (make-directory chai-export-preview-directory t))
-    (with-temp-file preview-file
-      (insert out))
-    (message "Saved Chai export: %s" preview-file)
-    preview-file))
 
 ;;; Store and insert notes
 
@@ -1686,6 +1988,9 @@ non-file buffers record the buffer name and major mode."
 (defun chai--org-buffer-setup ()
   "Setup Chai features in the current Org buffer."
   (chai--org-buffer-render-annotations)
+  ;; Typing moves the marks that follow, so a saved book is recorded again.
+  (when (chai-marks--book-id buffer-file-name)
+    (add-hook 'after-save-hook #'chai-marks-note-buffer nil t))
   (when (boundp 'context-menu-functions)
     (add-hook 'context-menu-functions #'chai-context-menu nil t)
     (chai--install-context-menu-keys)))
